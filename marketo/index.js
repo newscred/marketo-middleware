@@ -6,6 +6,8 @@ import { prepareMKTOTokenData } from './tokenMapper.js';
 import { generateEmail } from './service.js';
 import Accessify from '../accessify/index.js';
 
+const PUBLISH_EVENT_NAME = 'asset_published';
+
 function _getConfigFromENV() {
   return {
     PREVIEW_FOLDER_ID: process.env.PREVIEW_FOLDER_ID || 92,
@@ -20,6 +22,17 @@ function _getConfigFromENV() {
 
 export async function publishMarketo(req, res) {
   const payload = req.body;
+  // Content updates and unpublishing are delivered to this endpoint as well, and are
+  // acknowledged without touching Marketo. Otherwise each would run the publish flow and
+  // clone a new program. As a defensive default, a payload without an event name is
+  // treated as a publish.
+  if (payload.event_name && payload.event_name !== PUBLISH_EVENT_NAME) {
+    log().info({
+      eventName: payload.event_name,
+      publishingEventId: payload.data?.publishing_event?.id,
+    }, 'ignoring publishing webhook event that is not a publish');
+    return res.status(200).json({message: `ignored ${payload.event_name} event`});
+  }
   const structuredContent = payload.data.assets.structured_contents[0];
   const contentTypeName = structuredContent.content_body.content_type.name;
   const orgId = payload.data.organization.id;
