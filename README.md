@@ -18,6 +18,10 @@ was skipped.
 Updates to published content, and unpublishing, are accepted but make no
 change in Marketo.
 
+The same publish can be delivered to the app more than once, for example when
+CMP retries a delivery. A repeated delivery of a publish that has already
+succeeded, or is still in progress, does not create another program.
+
 ## Logging
 
 A hosted app's output appears in CMP as the app's *Application Logs*, which is

@@ -5,6 +5,14 @@ import Marketo from './cli.js';
 import { prepareMKTOTokenData } from './tokenMapper.js';
 import { generateEmail } from './service.js';
 import Accessify from '../accessify/index.js';
+import {
+  MARKER_STATUS,
+  isStillInProgress,
+  isUsablePublishingEventId,
+  readPublishingEventMarker,
+  recordPublishingEventProgress,
+  writePublishingEventMarker,
+} from './publishingEventMarker.js';
 
 const PUBLISH_EVENT_NAME = 'asset_published';
 
@@ -18,6 +26,25 @@ function _getConfigFromENV() {
     MARKETO_CLIENT_SECRET: process.env.MARKETO_CLIENT_SECRET,
     MARKETO_BASE_URL: process.env.MARKETO_REST_URL,
   };
+}
+
+function _reportPublishingStatus(token, payload, structuredContentId, statusFields) {
+  return postPublicAPI(token, payload.data.publishing_event.links.publishing_metadata, {
+    data: [{
+      publishing_destination_updated_at: (new Date()).toISOString(),
+      asset_id: structuredContentId,
+      locale: 'en',
+      ...statusFields,
+    }],
+  });
+}
+
+function _reportPublished(token, payload, structuredContentId, publicURL) {
+  return _reportPublishingStatus(token, payload, structuredContentId, {
+    status: 'published',
+    status_message: 'Successfully published to Marketo',
+    public_url: publicURL,
+  });
 }
 
 export async function publishMarketo(req, res) {
@@ -51,60 +78,93 @@ export async function publishMarketo(req, res) {
     return res.status(200).json({message: 'not publishing since the contentType did not match'});
   }
   const contentType = contentTypeMapping[contentTypeName];
-  // get config data from accessify
-  const configFromAccessify = await accessify.getConfig();
-  const config = {
-    ...configFromEnv,
-    ...configFromAccessify
-  };
 
-  const fieldsWithLocal = structuredContent.content_body.latest_fields_version.fields;
   const structuredContentId = structuredContent.id;
+  const receivedPublishingEventId = payload.data.publishing_event.id;
+  const publishingEventId = isUsablePublishingEventId(receivedPublishingEventId) ? receivedPublishingEventId : null;
+  // Set once a Marketo program exists for this event, cloned by this delivery or an earlier one.
+  let programId;
+
+  if (publishingEventId) {
+    const marker = await readPublishingEventMarker(accessify, publishingEventId);
+    if (marker?.status === MARKER_STATUS.DONE) {
+      log().info({publishingEventId}, 'publishing event already handled, skipping repeated delivery');
+      return res.status(200).json({message: 'publishing event already handled'});
+    }
+    if (isStillInProgress(marker)) {
+      // Answered with 200, so the sender stops retrying. The earlier delivery reports the
+      // outcome to CMP.
+      log().info({publishingEventId}, 'publishing event is being handled by an earlier delivery, skipping');
+      return res.status(200).json({message: 'publishing event is already being handled'});
+    }
+    if (marker?.status === MARKER_STATUS.CREATED) {
+      log().info({publishingEventId}, 'program already created for this publishing event, reporting it to CMP');
+      await _reportPublished(token, payload, structuredContentId, marker.publicUrl);
+      await recordPublishingEventProgress(accessify, publishingEventId, MARKER_STATUS.DONE, {publicUrl: marker.publicUrl});
+      return res.status(200).json({success: true});
+    }
+    // The claim uses the throwing writer, not recordPublishingEventProgress. Otherwise a
+    // delivery that could not record its claim would carry on unguarded, and a retry
+    // arriving meanwhile would clone a second program.
+    programId = marker?.programId;
+    await writePublishingEventMarker(accessify, publishingEventId, MARKER_STATUS.IN_PROGRESS, {programId});
+  } else {
+    log().warn({receivedPublishingEventId}, 'publishing payload has no usable publishing event id, repeated deliveries cannot be detected');
+  }
+
   log().info('publishing marketo');
-
-  // prepare mkto token data
-  const mktoTokens = await prepareMKTOTokenData(fieldsWithLocal, contentType.mapping, token);
-  log().info('prepared MKTO token data');
-
-  // initialize marketo cli
-  const marketo = new Marketo(
-    config.MARKETO_BASE_URL,
-    config.MARKETO_CLIENT_ID,
-    config.MARKETO_CLIENT_SECRET,
-    contentType.programId,
-    orgId,
-    config.PUBLISH_FOLDER_ID,
-    token,
-  );
-  log().info({
-    baseURL: config.MARKETO_BASE_URL,
-    programID: contentType.programId,
-    orgId,
-    toFolderID: config.PUBLISH_FOLDER_ID
-  }, 'marketo cli initiated');
   let previewURL;
+  // Everything that can throw between the claim and the program existing belongs inside
+  // this try. Otherwise a failure would leave the claim in progress, and repeated
+  // deliveries would be skipped while CMP never hears about the failure.
   try {
+    const configFromAccessify = await accessify.getConfig();
+    const config = {
+      ...configFromEnv,
+      ...configFromAccessify
+    };
+    const fieldsWithLocal = structuredContent.content_body.latest_fields_version.fields;
+    const mktoTokens = await prepareMKTOTokenData(fieldsWithLocal, contentType.mapping, token);
+    log().info('prepared MKTO token data');
+
+    const marketo = new Marketo(
+      config.MARKETO_BASE_URL,
+      config.MARKETO_CLIENT_ID,
+      config.MARKETO_CLIENT_SECRET,
+      contentType.programId,
+      orgId,
+      config.PUBLISH_FOLDER_ID,
+      token,
+    );
+    log().info({
+      baseURL: config.MARKETO_BASE_URL,
+      programID: contentType.programId,
+      orgId,
+      toFolderID: config.PUBLISH_FOLDER_ID
+    }, 'marketo cli initiated');
     await marketo.initialize();
 
     // generate marketo email
-    ({ previewURL } = await generateEmail(marketo, mktoTokens, `${structuredContent.title}-${(new Date()).toISOString()}`));
+    ({ previewURL } = await generateEmail(marketo, mktoTokens, `${structuredContent.title}-${(new Date()).toISOString()}`, {
+      existingProgramId: programId,
+      onProgramCloned: async (clonedProgram) => {
+        programId = clonedProgram.id;
+        await recordPublishingEventProgress(accessify, publishingEventId, MARKER_STATUS.IN_PROGRESS, {programId});
+      },
+    }));
     log().info({url: previewURL}, 'preview generated');
   } catch (err) {
     /*
-    Report the failure back to CMP so the reason is visible in the publishing tab.
-    Without this the author only ever sees the generic webhook error, and the
-    Marketo message is lost.
+    Report the failure back to CMP so the reason is visible in the Publishing tab.
+    Otherwise the author sees only the generic webhook error, and the underlying
+    error message is lost.
     */
     log().error({err}, 'marketo publishing failed, reporting failed status to CMP');
+    await recordPublishingEventProgress(accessify, publishingEventId, MARKER_STATUS.FAILED, {programId});
     try {
-      await postPublicAPI(token, payload.data.publishing_event.links.publishing_metadata, {
-        data: [{
-          status: 'failed',
-          status_message: String(err.message).slice(0, 500),
-          publishing_destination_updated_at: (new Date()).toISOString(),
-          asset_id: structuredContentId,
-          locale: 'en'
-        }],
+      await _reportPublishingStatus(token, payload, structuredContentId, {
+        status: 'failed',
+        status_message: String(err.message).slice(0, 500),
       });
     } catch (reportErr) {
       // Never let the reporting failure mask the Marketo error that caused it.
@@ -113,16 +173,9 @@ export async function publishMarketo(req, res) {
     throw err;
   }
 
-  await postPublicAPI(token, payload.data.publishing_event.links.publishing_metadata, {
-    data: [{
-      status: 'published',
-      status_message: 'Successfully published to Marketo',
-      publishing_destination_updated_at: (new Date()).toISOString(),
-      public_url: previewURL,
-      asset_id: structuredContentId,
-      locale: 'en'
-    }],
-  });
+  await recordPublishingEventProgress(accessify, publishingEventId, MARKER_STATUS.CREATED, {publicUrl: previewURL});
+  await _reportPublished(token, payload, structuredContentId, previewURL);
+  await recordPublishingEventProgress(accessify, publishingEventId, MARKER_STATUS.DONE, {publicUrl: previewURL});
   log().info('publishing completed');
   return res.status(200).json({success: true});
 };
