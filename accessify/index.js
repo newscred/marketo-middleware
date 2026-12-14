@@ -12,11 +12,18 @@ export default class Accessify {
   get publicURL() {
     return `${process.env.ACCESSIFY_PUBLIC_URL || process.env.ACCESSIFY_URL}/value`;
   }
-  async store(key, value) {
+  async store(key, value, mimeType = 'text/html', { expiresAtEpochSeconds } = {}) {
+    const data = { value, mimeType };
+    if (expiresAtEpochSeconds) {
+      // accessify's docs show ttl as a plain epoch number, but accessify writes it into its
+      // DynamoDB item unconverted, so it has to be a DynamoDB number attribute. A plain
+      // number is rejected, and the whole write fails.
+      data.ttl = { N: String(expiresAtEpochSeconds) };
+    }
     await requestCMP('accessifyStore', {
       method: 'put',
       url: `${this.baseURL}/${key}`,
-      data: { value, mimeType: 'text/html' },
+      data,
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.token}` },
     });
     return `${this.publicURL}/${key}`;
