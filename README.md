@@ -4,6 +4,20 @@ Starter code for the Marketo integration in Optimizely CMP. When the
 integration is enabled, a copy of this code is added to your organization's
 repository and runs as a hosted app.
 
+## Publishing
+
+Each publish of a content type listed in *Content Type Mapping* clones that
+type's Marketo program into the folder set in *Publish Folder ID* and fills in
+the new program's tokens from the content's fields. The app then reports the
+outcome to the task's Publishing tab: a link to a preview of the email if it
+succeeded, or the error message if publishing to Marketo failed. A publish of
+a structured content type that is not listed there is acknowledged without
+creating a program or reporting a status; the Application Logs show that it
+was skipped.
+
+Updates to published content, and unpublishing, are accepted but make no
+change in Marketo.
+
 ## Logging
 
 A hosted app's output appears in CMP as the app's *Application Logs*, which is
